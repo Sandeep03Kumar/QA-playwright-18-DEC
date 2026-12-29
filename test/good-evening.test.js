@@ -24,8 +24,8 @@ let childStdout = '';
 let childStderr = '';
 let childError = null;
 
-// A child terminated by a signal keeps exitCode null and sets signalCode, and a
-// failed spawn never reports an exit at all, so one predicate covers all three.
+// A child terminated by a signal keeps exitCode null and sets signalCode; a failed
+// spawn sets exitCode and emits no 'exit' event, so one predicate covers all three.
 function hasExited() {
   return childError !== null || child.exitCode !== null || child.signalCode !== null;
 }
