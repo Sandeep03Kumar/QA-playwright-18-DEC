@@ -22,6 +22,13 @@ const PLAIN_TEXT = 'text/plain';
 let child;
 let childStdout = '';
 let childStderr = '';
+let childError = null;
+
+// A child terminated by a signal keeps exitCode null and sets signalCode, and a
+// failed spawn never reports an exit at all, so one predicate covers all three.
+function hasExited() {
+  return childError !== null || child.exitCode !== null || child.signalCode !== null;
+}
 
 function portIsFree() {
   return new Promise((resolve) => {
@@ -34,7 +41,7 @@ function portIsFree() {
   });
 }
 
-function httpGet(urlPath) {
+function httpGet(urlPath, timeoutMs = READY_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
     const req = http.request(
       {
@@ -43,7 +50,7 @@ function httpGet(urlPath) {
         path: urlPath,
         method: 'GET',
         agent: false,
-        timeout: READY_TIMEOUT_MS,
+        timeout: timeoutMs,
       },
       (res) => {
         const chunks = [];
@@ -69,20 +76,37 @@ function httpGet(urlPath) {
 async function waitForReady(deadlineMs) {
   const deadline = Date.now() + deadlineMs;
   for (;;) {
-    if (child.exitCode !== null) {
+    if (!hasExited()) {
+      let answered = false;
+      try {
+        // An attempt gets only the budget that is left, so the poll cannot outlive
+        // the deadline by a fresh full timeout.
+        await httpGet('/', Math.max(1, deadline - Date.now()));
+        answered = true;
+      } catch (error) {
+        if (Date.now() >= deadline) {
+          throw new Error(
+            `server did not become ready within ${deadlineMs} ms (last error: ${error.message}); stderr: ${childStderr}`
+          );
+        }
+      }
+      // A foreign listener that took the port after the precondition check can
+      // answer the probe, so the child is checked again before its answer counts.
+      if (answered && !hasExited()) {
+        return;
+      }
+    }
+    // A failed spawn sets childError and may never emit 'exit', so it is reported
+    // before the exit state that it also sets.
+    if (childError !== null) {
       throw new Error(
-        `server exited before becoming ready (exit code ${child.exitCode}); stderr: ${childStderr}`
+        `server failed to start (spawn error: ${childError.message}); stderr: ${childStderr}`
       );
     }
-    try {
-      await httpGet('/');
-      return;
-    } catch (error) {
-      if (Date.now() >= deadline) {
-        throw new Error(
-          `server did not become ready within ${deadlineMs} ms (last error: ${error.message}); stderr: ${childStderr}`
-        );
-      }
+    if (hasExited()) {
+      throw new Error(
+        `server exited before becoming ready (exit code ${child.exitCode}, signal ${child.signalCode}); stderr: ${childStderr}`
+      );
     }
     await new Promise((resolve) => setTimeout(resolve, READY_POLL_MS));
   }
@@ -96,6 +120,11 @@ before(async () => {
   child = spawn(process.execPath, ['server.js'], {
     cwd: ROOT,
     stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  // A failed spawn reports its cause only through 'error', which is thrown as
+  // uncaught without a listener; it is stored for waitForReady to abort on.
+  child.on('error', (error) => {
+    childError = error;
   });
   child.stdout.on('data', (chunk) => {
     childStdout += chunk.toString('utf8');
@@ -115,7 +144,9 @@ after(async () => {
   }
   // A killed but unreaped child still holds the port, so the exit is awaited
   // before the port is checked; otherwise the next run fails with EADDRINUSE.
-  if (child && child.exitCode === null) {
+  // A child that already exited, by code or by signal, has already fired 'exit'
+  // and must not be awaited again.
+  if (!hasExited()) {
     const exited = new Promise((resolve) => child.once('exit', resolve));
     child.kill('SIGTERM');
     await exited;
@@ -156,7 +187,16 @@ describe('preserved behavior', () => {
 
 describe('startup', () => {
   it('starts without errors and announces readiness on stdout', () => {
-    assert.equal(child.exitCode, null);
+    assert.equal(
+      child.exitCode,
+      null,
+      `server exited before the startup case ran; stderr: ${childStderr}`
+    );
+    assert.equal(
+      child.signalCode,
+      null,
+      `server was killed by a signal before the startup case ran; stderr: ${childStderr}`
+    );
     assert.equal(childStderr, '');
     assert.ok(
       childStdout.includes(READY_LINE),
