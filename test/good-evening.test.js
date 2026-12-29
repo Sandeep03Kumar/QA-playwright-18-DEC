@@ -37,7 +37,14 @@ function portIsFree() {
 function httpGet(urlPath) {
   return new Promise((resolve, reject) => {
     const req = http.request(
-      { host: HOST, port: PORT, path: urlPath, method: 'GET', agent: false },
+      {
+        host: HOST,
+        port: PORT,
+        path: urlPath,
+        method: 'GET',
+        agent: false,
+        timeout: READY_TIMEOUT_MS,
+      },
       (res) => {
         const chunks = [];
         res.on('data', (chunk) => chunks.push(chunk));
@@ -51,6 +58,9 @@ function httpGet(urlPath) {
         res.on('error', reject);
       }
     );
+    // A socket that never answers would otherwise leave the promise pending forever
+    // and the readiness deadline would never be evaluated.
+    req.on('timeout', () => req.destroy(new Error('request timed out')));
     req.on('error', reject);
     req.end();
   });
@@ -98,6 +108,11 @@ before(async () => {
 });
 
 after(async () => {
+  // A before hook that failed the precondition spawned nothing, so there is no
+  // teardown to verify and the foreign listener is what holds the port.
+  if (!child) {
+    return;
+  }
   // A killed but unreaped child still holds the port, so the exit is awaited
   // before the port is checked; otherwise the next run fails with EADDRINUSE.
   if (child && child.exitCode === null) {
